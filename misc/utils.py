@@ -3,7 +3,7 @@ from matplotlib.colors import LinearSegmentedColormap
 from typing import Union
 
 
-dtype = torch.cuda.FloatTensor
+dtype = torch.float32
 
 
 def custom_div_cmap(

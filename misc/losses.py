@@ -1,11 +1,10 @@
-from curses import window
 import torch
 import torch.signal.windows as win
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 
-dtype = torch.cuda.FloatTensor
+dtype = torch.float32
 
 
 def hessian_loss(img: torch.Tensor, sigma):
@@ -13,7 +12,7 @@ def hessian_loss(img: torch.Tensor, sigma):
     img: d x h x w
     sigma: scale along z(d) axis
     """
-    sigma = torch.Tensor([sigma]).type(torch.float32).to(img.device)
+    sigma = torch.tensor([sigma], dtype=torch.float32, device=img.device)
     fun = torch.abs
     dz = img[1:, :, :] - img[:-1, :, :]  # [d-1, h, w]
     dx = img[:, 1:, :] - img[:, :-1, :]  # [d, h-1, w]
@@ -66,7 +65,7 @@ def ssim_loss(img1, img2):
         / torch.clamp((mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2), min=1e-8, max=1e8)
     )
 
-    return loss.type(dtype)
+    return loss.to(dtype=dtype)
 
 
 class GFDMAE_Loss(torch.nn.Module):

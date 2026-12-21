@@ -5,6 +5,11 @@ Customized functions to create specific name for our models
 import os
 
 
+def _dataset_name(root_dir: str) -> str:
+    name = os.path.basename(os.path.normpath(root_dir))
+    return name if name and name not in (".", os.sep) else "dataset"
+
+
 def spherical_encoding_suffixs(args, iter):
     data_name = args.data_stack_name.split(".")[0]
     suffix = (
@@ -107,14 +112,14 @@ def pretrain_model_path(args, model_name=""):
 
     pretrain_model_path = os.path.join(
         args.net_obj_save_path_pretrained_prefix,
-        "PretrainModel_" + model_name + args.root_dir.split("/")[-2] + pretrain_suffix,
+        "PretrainModel_" + model_name + _dataset_name(args.root_dir) + pretrain_suffix,
     )
 
     return pretrain_model_path
 
 
 def trained_model_path(args, model_name=""):
-    if args.inr_act_type in ["SIREN", "Gauss", "WIRE"]:
+    if args.inr_act_type in ["SIREN", "Gauss", "WIRE", "HashGrid"]:
         trained_suffix = inr_suffixs(args, args.training_num_iter)
     elif args.encoding_option == "spherical" or args.encoding_option == "PIEE":
         trained_suffix = spherical_encoding_suffixs(args, args.training_num_iter)
@@ -130,7 +135,7 @@ def trained_model_path(args, model_name=""):
 
     trained_model_path = os.path.join(
         args.net_obj_save_path_trained_prefix,
-        "TrainedModel_" + model_name + args.root_dir.split("/")[-2] + trained_suffix,
+        "TrainedModel_" + model_name + _dataset_name(args.root_dir) + trained_suffix,
     )
 
     return trained_model_path

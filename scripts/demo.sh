@@ -8,7 +8,7 @@ psf_y="<psf y length>"
 psf_x="<psf x length>"
 # Filename of the wide-field stack, should be located under the root_dir
 #   replace <measurement> with your measurement file name
-wide_filed="<measurement>.tif"
+wide_field="<measurement>.tif"
 # Activation function for INR
 #   options: "ReLU"/"SIREN"/"WIRE"/"HashGrid"
 act_func="ReLU"
@@ -17,7 +17,7 @@ act_func="ReLU"
 encoding="PIEE"
 # Output intensity upper bound of the network
 #   empirically 20 or 50
-max_val=50 
+max_val=50
 # Loss weight for hessian term, empirically from 1e-4 to 1e-3
 hessian=5e-4
 # z-scale for hessian term
@@ -32,15 +32,17 @@ train_iter=2000
 # Replace <data_name> with your dataset name
 # Replace <your_exp_name> with your experiment name
 #   results will be stored under "exp/<your_exp_name>"
+# Pass multiple GPU IDs (e.g. --gpu_list 0 1 2) for multi-GPU parallelization.
 python main.py \
 --psf_generation "External" \
 --config "source/<data_name>/config.yaml" \
 --psf_shape ${psf_z} ${psf_y} ${psf_x} \
 --root_dir "./source/<data_name>/" \
---data_stack_name ${wide_filed} \
---init_stack_name ${wide_filed} \
+--data_stack_name ${wide_field} \
+--init_stack_name ${wide_field} \
 --exp_name "<your_exp_name>" \
---gpu_list 0 1 2 \
+--gpu_list 0 \
+--inr_act_type ${act_func} \
 --hessian_weight ${hessian} \
 --hessian_z_scale ${hess_zscale} \
 --fdmae_loss_weight ${gfdmae} \
@@ -52,7 +54,7 @@ python main.py \
 --radial_encoding_depth 6 \
 --axial_pad_length 0 \
 --lateral_pad_length 20 \
---loading_pretrained_model "True" \
+--loading_pretrained_model "False" \
 --saving_model "True" \
 --log_option "True" \
 --nerf_max_val ${max_val}

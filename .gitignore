@@ -4,5 +4,6 @@ misc/__pycache__/
 exp/
 rec/
 *.ipynb
+!block_wise-preview.ipynb
 source/*
 !source/purkinje

@@ -23,15 +23,16 @@ You Zhou<sup>†</sup>, Chenyu Xu<sup>†</sup>, Zhouyu Jin<sup>†</sup>, Yanqi
 </div>
 
 
-Code Repository of [*<u>**P**</u>hysics-<u>**I**</u>nformed <u>**E**</u>llipsoidal <u>**C**</u>oordinate <u>**E**</u>ncoding <u>**I**</u>mplicit <u>**N**</u>eural <u>**R**</u>epresentation (**PIECE-INR**) for high-resolution volumetric wide-field microscopy*](https://www.biorxiv.org/content/10.1101/2024.10.17.618813v1). In this paper, we work for axial-scanning wide-field fluorescnece microscopy restoration with INR technique, and achieve high-resolution volumetric imaging resluts by incorporating specific physical constraint and prior into the self-supervised paradigm.
+Code Repository of [*<u>**P**</u>hysics-<u>**I**</u>nformed <u>**E**</u>llipsoidal <u>**C**</u>oordinate <u>**E**</u>ncoding <u>**I**</u>mplicit <u>**N**</u>eural <u>**R**</u>epresentation (**PIECE-INR**) for high-resolution volumetric wide-field microscopy*](https://www.biorxiv.org/content/10.1101/2024.10.17.618813v1). In this paper, we address axial-scanning wide-field fluorescence microscopy restoration with an INR framework, achieving high-resolution volumetric imaging results by incorporating optical physical constraints and priors into a self-supervised paradigm.
 
 <div align="center">
   <img src="./pic/PIECE-INR_pipeline.svg" alt="PIECE-INR_pipeline">
 </div>
 
 # Update
-- **2026.02.01**: Enhance the visualization and monitoring of multi-processes progress bar
-- **2025.07.08**: Add performance comprison with [Instant-NGP](https://github.com/NVlabs/instant-ngp) implementation
+- **2026.12**: Add adaptive lateral block layout (`misc/block_layout.py`), interactive block & threshold preview notebook ([`block_wise-preview.ipynb`](./block_wise-preview.ipynb)), post-warmup cosine learning-rate decay fix, and `HashGrid` baseline alignment
+- **2026.02.01**: Enhance the visualization and monitoring of multi-process progress bars
+- **2025.07.08**: Add performance comparison with [Instant-NGP](https://github.com/NVlabs/instant-ngp) implementation
 
 # Python Packages
 Here are versions of some important python package.
@@ -49,19 +50,20 @@ torch==2.6.0
 torchvision==0.21.0
 tqdm==4.67.1
 ```
-or you can setup the environment by directly running 
+On **Linux (`x86_64`)**, you can set up the environment directly by running:
 ```bash
 conda env create -f environment.yml
 conda activate piece_inr
 ```
+(On Windows or macOS, please create a Python 3.9+ environment with CUDA-enabled PyTorch and install the core packages listed above via `pip`.)
 
 ***Note that***: If you want to run the baseline of [InstantNGP](https://github.com/NVlabs/instant-ngp), an additional [tiny-cuda-nn](https://github.com/NVlabs/tiny-cuda-nn) package is needed.
 
 # Data Preparation
 
-PIECE-INR takes the **wide-field measurement stack** and a exteranlly generated **PSF stack** as input, which should be located in `source/<data_name>`. For simulation, a **reference Ground truth** is also needed to calculate metrics. What's more, a `config.yaml` should be provided to specify the optical system parameters.
+PIECE-INR takes the **wide-field measurement stack** and an externally generated **PSF stack** as input, which should be located in `source/<data_name>`. For simulation, a **reference ground truth** can also be provided to calculate quantitative metrics. In addition, a `config.yaml` file is used to specify the optical system parameters.
 
-The `config.yaml` file specify the physical parameters of the wide-field microscopy system, which are listed below:
+The `config.yaml` file specifies the physical parameters of the wide-field microscopy system, as listed below:
 
 | key name | description | 
 | ---------- | ----------- |
@@ -72,7 +74,7 @@ The `config.yaml` file specify the physical parameters of the wide-field microsc
 | `psf_dx`, `psf_dy` | Lateral pixel size of wide-field microscopy (um) |
 
 
-As an example, we provide the [simulated Purkinje cell sample](./source/purkinje/) in Fig. 2, which contain the GT (*`sample.tif`*, downloaded from [CIL Dataset](https://doi.org/doi:10.7295/W9CIL40021)), born-wolf model PSF (*`psf.tif`*), simulated wide-field measurement (*`measurement.tif`*) and config file (*`config.yaml`*). 
+As an example, we provide the [simulated Purkinje cell sample](./source/purkinje/) in Fig. 2, which contains the reference volume (*`sample.tif`*, downloaded from [CIL Dataset](https://doi.org/10.7295/W9CIL40021)), Born-Wolf model PSF (*`psf.tif`*), simulated wide-field measurement (*`measurement.tif`*), and configuration file (*`config.yaml`*).
 
 
 # Quick Start
@@ -95,10 +97,12 @@ Create a shell script to specify your experiment configuration, including:
 - Data directory path
 - Experiment name
 - Loss function weights
-- Training epoches 
+- Training iterations
 - Other runtime parameters
 
-A template script is available [here](./scripts/demo.sh). For a comprehensive description of all command-line arguments, you can run:
+A template script is available [here](./scripts/demo.sh) (uses `--gpu_list 0` by default; pass multiple device IDs such as `--gpu_list 0 1 2` for multi-GPU parallelization). For large-FOV stacks containing extensive background regions, you can open [`block_wise-preview.ipynb`](./block_wise-preview.ipynb) to inspect the lateral block grid on the MIP and preview optional `--pure_background_mean_gate` and `--pure_background_variance_gate` thresholds before launching training.
+
+For a comprehensive description of all command-line arguments, run:
 ```bash
 python opt.py -h
 ```
@@ -123,6 +127,7 @@ PIECE-INR
     |-fluor_rec3d.py: reconstructor code
     |-main.py: main training code
     |-ngp_demo.py: a demo baseline based on InstantNGP
+    |-block_wise-preview.ipynb: interactive preview of block layout and selection thresholds
 ```
 
 # Citation

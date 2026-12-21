@@ -28,12 +28,47 @@ DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 random.seed(77)
 
 
-def index2ij(idx, row_num):
-    return idx // row_num, idx % row_num
+def index2ij(idx, row_num, col_num):
+    return idx // col_num, idx % col_num
 
 
-def ij2index(i, j, row_num):
-    return i * row_num + j
+def ij2index(i, j, row_num, col_num):
+    return i * col_num + j
+
+
+def assert_matching_block_layout(measurement_splitter, other_splitter, label):
+    if measurement_splitter.layout_signature != other_splitter.layout_signature:
+        raise ValueError(
+            "{} stack block layout {} does not match measurement layout {}".format(
+                label,
+                other_splitter.layout_signature,
+                measurement_splitter.layout_signature,
+            )
+        )
+
+
+def block_data_stack_name(
+    original_name,
+    row_index,
+    col_index,
+    block_splitter,
+):
+    base_name = os.path.splitext(os.path.basename(original_name))[0].split("-")[0]
+    if not block_splitter.is_nominal_uniform_layout:
+        base_name += "-layout{}".format(block_splitter.layout_signature)
+    return "{}-{}-{}.tif".format(base_name, row_index, col_index)
+
+
+def save_block_layout(block_splitter, save_dir):
+    path = os.path.join(save_dir, "block_layout.json")
+    with open(path, "w", encoding="utf-8") as file:
+        json.dump(
+            block_splitter.layout.to_dict(block_splitter.stack.shape),
+            file,
+            indent=2,
+            sort_keys=True,
+        )
+    return path
 
 
 def null_func(*args, **kwargs):
@@ -52,51 +87,52 @@ def progress_monitor(
     completed_count,
     total_gpus,
     row_num,
+    col_num,
     progress_manager: ProgressManager,
     block_counts,
 ):
-    """主进程进度监控线程 - 定期刷新进度条
+    """Main-process monitoring thread that refreshes multi-GPU progress bars.
 
     Args:
-        progress_state: 共享进度状态字典
-        completed_count: 已完成的 GPU 数量
-        total_gpus: 总 GPU 数
-        progress_manager: ProgressManager 实例
-        block_counts: 每个 GPU 的块数 {gpu_id: count}
+        progress_state: Shared multiprocessing progress dictionary
+        completed_count: Shared counter of finished GPU workers
+        total_gpus: Total number of active GPUs
+        progress_manager: ProgressManager instance
+        block_counts: Assigned block count per GPU {gpu_id: count}
     """
     import time
 
     while completed_count.value < total_gpus:
-        # 处理块开始事件
+        # Handle block-start event
         if "block_start" in progress_state:
             info = progress_state.pop("block_start")
             progress_manager.start_block(
                 info["gpu_id"], info["block_id"], info["total_iter"], info["phase"]
             )
 
-        # 处理阶段切换事件 (pretrain -> train)
+        # Handle phase-switch event (pretrain -> train)
         if "phase_switch" in progress_state:
             info = progress_state.pop("phase_switch")
             i, j = (info["i_index"], info["j_index"])
-            block_id = ij2index(i, j, row_num)
+            block_id = ij2index(i, j, row_num, col_num)
             progress_manager.switch_phase(
                 info["gpu_id"], block_id, info["total_iter"], info["new_phase"]
             )
 
-        # 更新迭代进度
+        # Refresh per-block iteration progress
         for key, info in list(progress_state.items()):
             if isinstance(key, tuple) and len(key) == 4:
                 gpu_id, i_idx, j_idx, phase = key
-                block_id = ij2index(i_idx, j_idx, row_num)
+                block_id = ij2index(i_idx, j_idx, row_num, col_num)
                 step = info.get("step", 0)
                 total = info.get("total", 1)
                 desc = info.get("desc", "")
 
                 progress_manager.update_iter_progress(gpu_id, block_id, phase, step, total, desc)
 
-        time.sleep(0.1)  # 每100ms刷新一次
+        time.sleep(0.1)  # Refresh every 100 ms
 
-    # 清理剩余的状态
+    # Close all progress bars when finished
     progress_manager.close()
 
 
@@ -120,16 +156,20 @@ def process_image_block(
 
     device = torch.device(f"cuda:{gpu_id}")
     rec_blocks = {}
+    original_data_stack_name = args.data_stack_name
     for block_id in block_list:
-        i, j = index2ij(block_id, row_num)
+        i, j = index2ij(block_id, row_num, col_num)
         block = block_splitter(i, j)
         init_block = initial_splitter(i, j)
         ref_block = refrence_splitter(i, j)
         block_var = block.var()
         block_mean = block.mean()
-        args.data_stack_name = args.data_stack_name.split(".")[0].split("-")[
-            0
-        ] + "-{}-{}.tif".format(i, j)
+        args.data_stack_name = block_data_stack_name(
+            original_data_stack_name,
+            i,
+            j,
+            block_splitter,
+        )
 
         if (
             block_var < args.pure_background_variance_gate
@@ -207,6 +247,7 @@ def main(args, i_index: list = [], j_index: list = [], gpu_list: list = []):
         args.lateral_overlap,
         mask_mode=args.mask_mode,
     )
+    save_block_layout(block_splitter, args.save_dir)
 
     if (  # check whether need another splitter to schedule initialization
         os.path.exists(os.path.join(args.root_dir, args.init_stack_name))
@@ -220,6 +261,11 @@ def main(args, i_index: list = [], j_index: list = [], gpu_list: list = []):
             args.lateral_view,
             args.lateral_overlap,
             mask_mode=args.mask_mode,
+        )
+        assert_matching_block_layout(
+            block_splitter,
+            initial_splitter,
+            "initial",
         )
     else:
         init_FOV = whole_FOV.copy()
@@ -235,6 +281,11 @@ def main(args, i_index: list = [], j_index: list = [], gpu_list: list = []):
             args.lateral_view,
             args.lateral_overlap,
             mask_mode=args.mask_mode,
+        )
+        assert_matching_block_layout(
+            block_splitter,
+            reference_splitter,
+            "reference",
         )
         metric_device = (
             torch.device("cuda:{}".format(gpu_list[0]))
@@ -255,16 +306,35 @@ def main(args, i_index: list = [], j_index: list = [], gpu_list: list = []):
 
     start_time = time.time()
 
+    psf_preview_loader = ld.MicroDataLoader(
+        args,
+        physics_manager.PSF_params(),
+        measurement=block_splitter(0, 0),
+        init_guess=initial_splitter(0, 0),
+    )
+    global_psf = psf_preview_loader.load(PSF_shape=args.psf_shape)["psf"]
+    vis.display_stack_MIP(
+        np.log(global_psf + 1e-3), "PSF", "max", "gray", args.save_dir
+    )
+    vis.display_stack_MIP(
+        np.log(np.abs(np.fft.fftshift(np.fft.fftn(global_psf))) + 1e-3),
+        "OTF",
+        "max",
+        "gray",
+        args.save_dir,
+    )
+
     block_args = Namespace(**copy.deepcopy(vars(args)))
+    block_args.save_global_psf_otf = False
 
     global_block_list = []  # global block index need to be processed
     for i in i_index_iterable:
         for j in j_index_iterable:
-            global_block_list.append(ij2index(i, j, row_num))
+            global_block_list.append(ij2index(i, j, row_num, col_num))
 
     blocks_process_indicator = np.zeros((row_num, col_num), dtype=np.int8) - 1
     for block_id in global_block_list:
-        i, j = index2ij(block_id, row_num)
+        i, j = index2ij(block_id, row_num, col_num)
         block = block_splitter(i, j)
         block_var = block.var()
         block_mean = block.mean()
@@ -331,6 +401,7 @@ def main(args, i_index: list = [], j_index: list = [], gpu_list: list = []):
                     completed_count,
                     num_gpus,
                     row_num,
+                    col_num,
                     progress_manager,
                     block_counts,
                 ),
@@ -373,7 +444,7 @@ def main(args, i_index: list = [], j_index: list = [], gpu_list: list = []):
             for r in results:
                 blocks = r.get()
                 for block_id, block in blocks.items():
-                    i, j = index2ij(block_id, row_num)
+                    i, j = index2ij(block_id, row_num, col_num)
                     block_splitter.feedback_recovered_block(i, j, block)
 
     elif num_gpus == 1:
@@ -390,7 +461,7 @@ def main(args, i_index: list = [], j_index: list = [], gpu_list: list = []):
             progress_state=None,
         )
         for block_id, block in rec_blocks.items():
-            i, j = index2ij(block_id, row_num)
+            i, j = index2ij(block_id, row_num, col_num)
             block_splitter.feedback_recovered_block(i, j, block)
 
     # title: Post processing
@@ -407,14 +478,14 @@ def main(args, i_index: list = [], j_index: list = [], gpu_list: list = []):
 
     whole_FOV_rec_8b = whole_FOV_rec / whole_FOV_rec.max() * 255
     whole_FOV_rec_8b = whole_FOV_rec_8b.astype(np.uint8)
-    tiff.imsave(
+    tiff.imwrite(
         os.path.join(block_args.save_dir, "rec_whole_FOV_8b.tif"),
         whole_FOV_rec_8b,
     )
     print("Max value of whole FOV reconstruction: ", whole_FOV_rec.max())
     whole_FOV_rec_16b = whole_FOV_rec / whole_FOV_rec.max() * 65535
     whole_FOV_rec_16b = whole_FOV_rec_16b.astype(np.uint16)
-    tiff.imsave(
+    tiff.imwrite(
         os.path.join(block_args.save_dir, "rec_whole_FOV_16b.tif"),
         whole_FOV_rec_16b,
     )
@@ -434,17 +505,32 @@ if __name__ == "__main__":
     gfp = custom_div_cmap(2**16 - 1, mincol="#000000", midcol="#00FF00", maxcol="#FFFFFF")
 
     os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE"
-    os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:32"
 
     args = init_opts()
-    usable_gpus = args.gpu_list
+    if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
+        raise RuntimeError("CUDA GPU is required for reconstruction, but no CUDA device was found.")
+    device_count = torch.cuda.device_count()
+    requested_gpus = list(args.gpu_list) if len(args.gpu_list) > 0 else [0]
+    usable_gpus = [g for g in requested_gpus if 0 <= g < device_count]
+    invalid_gpus = [g for g in requested_gpus if g < 0 or g >= device_count]
+    if not usable_gpus:
+        raise ValueError(
+            f"Requested --gpu_list {requested_gpus} contains no valid CUDA device IDs "
+            f"(available device count: {device_count})."
+        )
+    if invalid_gpus:
+        print(
+            f"Warning: Requested GPU IDs {invalid_gpus} exceed available CUDA devices "
+            f"(count={device_count}); falling back to {usable_gpus}."
+        )
+    args.gpu_list = usable_gpus
     print("Usable GPUs ID: ", usable_gpus)
     args.psf_path = os.path.join(args.root_dir, args.psf_name)
     args.ref_path = os.path.join(args.root_dir, args.ref_name)
     args.pretrain_loss = "mse"
-    if not os.path.exists(args.net_obj_save_path_pretrained_prefix):
-        os.makedirs(args.net_obj_save_path_pretrained_prefix)
+    os.makedirs(args.net_obj_save_path_pretrained_prefix, exist_ok=True)
+    os.makedirs(args.net_obj_save_path_trained_prefix, exist_ok=True)
 
     # Set default steps to save intermediate results, just for checking
     #   - Early stage (steps 0–500): Save every 100 steps to capture rapid initial changes

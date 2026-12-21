@@ -99,9 +99,9 @@ def set_opts():
     parser.add_argument(
         "--psf_generation",
         type=str,
-        default="Angular",
-        choices=["Gibson", "Angular", "External"],
-        help="Angular: angular spectrum method, Gibson: Gibson-Lanni PSF, External: load PSF from file.",
+        default="External",
+        choices=["External", "Gibson"],
+        help="External: load PSF from file (e.g., Born-Wolf PSF), Gibson: Gibson-Lanni PSF.",
     )
     parser.add_argument(
         "--psf_shape",
@@ -166,15 +166,15 @@ def set_opts():
         "--pure_background_variance_gate",
         type=float,
         default=0.0,
-        help="Varianve gate for a block to be considered as a pure background block. \
-            If the varianve and mean value of a block is smaller than corresponding gates, \
-            it is considered as a pure background block.",
+        help="Variance gate for a block to be considered a low-information background block. "
+        "A block enters the low-information branch only if both its variance and mean "
+        "are strictly below their respective gates.",
     )
     parser.add_argument(
         "--pure_background_mean_gate",
         type=float,
         default=0.0,
-        help="Varianve gate for a block to be considered as a pure background block.",
+        help="Mean intensity gate for a block to be considered a low-information background block.",
     )
     # title: Positional encoding
     parser.add_argument(
@@ -250,7 +250,8 @@ def set_opts():
     )
     parser.add_argument(
         "--nerf_skips",
-        type=list,
+        nargs="*",
+        type=int,
         default=[2, 4, 6],
         help="Layer indices at which to add skip connections",
     )
@@ -304,7 +305,7 @@ def set_opts():
     parser.add_argument(
         "--loading_pretrained_model",
         type=str,
-        default="True",
+        default="False",
         choices=["True", "False"],
         help="Whether to load pretrained model weights",
     )

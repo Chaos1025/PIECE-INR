@@ -1,5 +1,5 @@
 """
-Demo file to reconstruct the entile FOV with a single InstantNGP network.
+Demo file to reconstruct the entire FOV with a single InstantNGP network.
 """
 
 import os
@@ -92,8 +92,15 @@ if __name__ == "__main__":
     # title: Basic arguments
     warnings.filterwarnings("ignore")
     args = init_opts()
-    DEVICE = torch.device(f"cuda:{args.gpu_list[0]}")
-    DTYPE = torch.cuda.FloatTensor
+    if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
+        raise RuntimeError("CUDA GPU is required for ngp_demo.py, but no CUDA device was found.")
+    gpu_id = args.gpu_list[0] if len(args.gpu_list) > 0 else 0
+    if gpu_id < 0 or gpu_id >= torch.cuda.device_count():
+        raise ValueError(
+            f"Requested GPU ID {gpu_id} is invalid (available device count: {torch.cuda.device_count()})."
+        )
+    DEVICE = torch.device(f"cuda:{gpu_id}")
+    DTYPE = torch.float32
     args.psf_path = os.path.join(args.root_dir, args.psf_name)
     args.ref_path = os.path.join(args.root_dir, args.ref_name)
     args.pretrain_loss = "hybrid"
@@ -103,14 +110,17 @@ if __name__ == "__main__":
     args.blocks_dir = os.path.join(args.save_dir, "blocks")
     physics_manager = PhysicsParamsManager(args)
 
+    dataset_name = os.path.basename(os.path.normpath(args.root_dir))
+    if not dataset_name or dataset_name in (".", os.sep):
+        dataset_name = "dataset"
     pretrained_model_name = (
-        f"Pretrained_InstantNGP_{args.root_dir.split('/')[-1]}_Iter{args.pretraining_num_iter}.pth"
+        f"Pretrained_InstantNGP_{dataset_name}_Iter{args.pretraining_num_iter}.pth"
     )
     pretrain_model_store_path = os.path.join(
-        args.net_obj_save_path_trained_prefix, pretrained_model_name
+        args.net_obj_save_path_pretrained_prefix, pretrained_model_name
     )
     trained_model_name = (
-        f"Trained_InstantNGP_{args.root_dir.split('/')[-1]}_Iter{args.training_num_iter}.pth"
+        f"Trained_InstantNGP_{dataset_name}_Iter{args.training_num_iter}.pth"
     )
     train_model_store_path = os.path.join(args.net_obj_save_path_trained_prefix, trained_model_name)
 
@@ -118,6 +128,8 @@ if __name__ == "__main__":
     os.makedirs(args.step_image_dir, exist_ok=True)
     os.makedirs(args.save_dir, exist_ok=True)
     os.makedirs(args.blocks_dir, exist_ok=True)
+    os.makedirs(args.net_obj_save_path_pretrained_prefix, exist_ok=True)
+    os.makedirs(args.net_obj_save_path_trained_prefix, exist_ok=True)
     save_opts(args, args.save_dir)
     save_step_list = [100 * i for i in range(6)] + [500 * i for i in range(2, 20)]
 
@@ -150,11 +162,11 @@ if __name__ == "__main__":
         psf_constraint=False,
         PSF_shape=psf_shape,
     )
-    psf = torch.from_numpy(data_pack["psf"]).type(DTYPE).to(DEVICE)
-    y = torch.from_numpy(data_pack["y"]).type(DTYPE).to(DEVICE)
-    init_data = torch.from_numpy(data_pack["init_data"]).type(DTYPE).to(DEVICE)
+    psf = torch.from_numpy(data_pack["psf"]).to(device=DEVICE, dtype=DTYPE)
+    y = torch.from_numpy(data_pack["y"]).to(device=DEVICE, dtype=DTYPE)
+    init_data = torch.from_numpy(data_pack["init_data"]).to(device=DEVICE, dtype=DTYPE)
     if "ref" in data_pack.keys():
-        ref = torch.from_numpy(data_pack["ref"]).type(DTYPE).to(DEVICE)
+        ref = torch.from_numpy(data_pack["ref"]).to(device=DEVICE, dtype=DTYPE)
         ref_exist = True
     else:
         ref_exist = False
@@ -168,7 +180,7 @@ if __name__ == "__main__":
     # title: Construct models
     config = load_config(os.path.join(args.root_dir, "ngp.yaml"))
     net = HashGridNeRF(config, args.nerf_num_filters, args.nerf_num_layers).to(DEVICE)
-    space_region = input_coord_3d(*recover_shape).to(DEVICE)
+    space_region = input_coord_3d(*recover_shape, **{"hash_grid": True}).to(DEVICE)
 
     propagator = PP(
         psf, psf_shape=psf_shape, obj_shape=recover_shape, boundary=args.boundary_holding_mode
@@ -177,13 +189,15 @@ if __name__ == "__main__":
     fdmae_loss = GFDMAE_Loss(recover_shape, win_params, device=DEVICE)
 
     # title: Pretraining
-    try:
-        if args.loading_pretrained_model != "True":
-            raise Exception("Do not load pretrained model")
-        net.load_state_dict(torch.load(pretrain_model_store_path))
-        print("Pre-trained model loaded.")
-    except Exception as e:
-        print(f"{e}\n Error occurs when loading pretrained model")
+    loaded_pretrained = False
+    if args.loading_pretrained_model == "True" and os.path.exists(pretrain_model_store_path):
+        try:
+            net.load_state_dict(torch.load(pretrain_model_store_path))
+            print("Pre-trained model loaded.")
+            loaded_pretrained = True
+        except Exception as e:
+            print(f"{e}\nError occurs when loading pretrained model")
+    if not loaded_pretrained:
         print("Start Pretraining")
         lr = args.pretraining_lr
         num_iter = args.pretraining_num_iter
@@ -194,7 +208,7 @@ if __name__ == "__main__":
         )
         scheduler = CosineAnnealingLR(optimizer, num_iter, lr / 25)
         loss_list = np.empty(shape=(1 + num_iter,))
-        loss_list[:] = np.NaN
+        loss_list[:] = np.nan
         tbar = tqdm(
             range(num_iter + 1),
         )
@@ -230,7 +244,7 @@ if __name__ == "__main__":
 
         fit_y_16b = fit_y_np / fit_y_np.max() * 65535
         fit_y_16b = fit_y_16b.astype(np.uint16)
-        tiff.imsave(
+        tiff.imwrite(
             os.path.join(args.save_dir, "pretrain_16b.tif"),
             fit_y_16b,
         )
@@ -253,9 +267,9 @@ if __name__ == "__main__":
     )
 
     loss_list = np.empty(shape=(1 + num_iter,))
-    loss_list[:] = np.NaN
+    loss_list[:] = np.nan
     loss_val_list = np.empty(shape=(1 + num_iter,))
-    loss_val_list[:] = np.NaN
+    loss_val_list[:] = np.nan
 
     optimizer = torch.optim.Adam(
         [{"params": net.parameters(), "lr": lr}],
@@ -290,14 +304,14 @@ if __name__ == "__main__":
             if step in save_step_list:
                 Logger.get_instance().dispaly_MIP(
                     obj.detach().cpu().numpy(),
-                    "network_output,step:%d" % step,
+                    "network_output,step-%d" % step,
                     projection_type,
                     "gray",
                     args.step_image_dir,
                 )
                 Logger.get_instance().dispaly_MIP(
                     meas_pred.detach().cpu().numpy(),
-                    "conv_output,step:%d" % step,
+                    "conv_output,step-%d" % step,
                     projection_type,
                     "gray",
                     args.step_image_dir,
@@ -375,7 +389,11 @@ if __name__ == "__main__":
 
     recover_obj_16b = recover_obj / recover_obj.max() * 65535
     recover_obj_16b = recover_obj_16b.astype(np.uint16)
-    tiff.imsave(
+    if args.saving_model == "True":
+        torch.save(net.state_dict(), train_model_store_path)
+        print("Trained network saved to " + train_model_store_path)
+
+    tiff.imwrite(
         os.path.join(args.save_dir, "rec_whole_FOV_16b.tif"),
         recover_obj_16b,
     )

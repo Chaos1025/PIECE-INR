@@ -1,10 +1,11 @@
 """
 Logger: manage logging and visualization.
-WarmupCosineAnnealingLR: customized warm-up cosing annealing learning rate scheduler.
-Micro3DReconstructor: 3D reconstruction class of wide-field fluorescnece microscopy imaging.
+WarmupCosineAnnealingLR: customized warm-up cosine annealing learning rate scheduler.
+Micro3DReconstructor: 3D reconstruction class of wide-field fluorescence microscopy imaging.
 """
 
 # title: Load Packages and Define Functions
+import math
 import os
 import tifffile as tiff
 import yaml
@@ -31,7 +32,7 @@ from torch.optim.lr_scheduler import (
     CosineAnnealingLR,
 )
 
-dtype = torch.cuda.FloatTensor
+dtype = torch.float32
 DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 torch.backends.cudnn.benchmark = True
 
@@ -77,7 +78,7 @@ class Logger:
     def save_stack(self, obj, title, save_dir):
         if not self.enabled:
             return
-        tiff.imsave(os.path.join(save_dir, title + ".tif"), obj)
+        tiff.imwrite(os.path.join(save_dir, title + ".tif"), obj)
 
 
 class WarmupCosineAnnealingLR(_LRScheduler):
@@ -93,19 +94,16 @@ class WarmupCosineAnnealingLR(_LRScheduler):
         self.warmup_epochs = warmup_epochs
         self.total_epochs = total_epochs
         self.min_lr = min_lr
-        self.cosine_scheduler = CosineAnnealingLR(
-            optimizer, T_max=total_epochs - warmup_epochs, eta_min=min_lr
-        )
         super(WarmupCosineAnnealingLR, self).__init__(optimizer, last_epoch)
 
     def get_lr(self):
         if self.last_epoch < self.warmup_epochs:
             # Linear warmup
             return [base_lr * (self.last_epoch / self.warmup_epochs) for base_lr in self.base_lrs]
-        else:
-            # cosing annealing
-            self.cosine_scheduler.last_epoch = self.last_epoch - self.warmup_epochs
-            return self.cosine_scheduler.get_last_lr()
+        decay_epochs = self.total_epochs - self.warmup_epochs
+        decay_step = min(self.last_epoch - self.warmup_epochs, decay_epochs)
+        cosine = (1 + math.cos(math.pi * decay_step / decay_epochs)) / 2
+        return [self.min_lr + (base_lr - self.min_lr) * cosine for base_lr in self.base_lrs]
 
 
 class Micro3DReconstructor(nn.Module):
@@ -155,6 +153,10 @@ class Micro3DReconstructor(nn.Module):
             return int(i_index), int(j_index)
 
         self.i_index, self.j_index = name2index(args.data_stack_name)
+        self.block_log_dir = os.path.join(
+            args.step_image_dir, f"block_{self.i_index}_{self.j_index}"
+        )
+        os.makedirs(self.block_log_dir, exist_ok=True)
 
         self.net_obj_save_path_pretrained = pretrain_model_path(args, "Seminerf")
         self.net_obj_save_path_trained = trained_model_path(args, "Seminerf")
@@ -184,7 +186,10 @@ class Micro3DReconstructor(nn.Module):
             INPUT_HEIGHT + lateral_padding,
         )
 
-        space_region = input_space_3d(*self.coord_shape)  # [d, h, w, 3]
+        if args.inr_act_type == "HashGrid":
+            space_region = input_space_3d(*self.coord_shape, **{"hash_grid": True})  # [d, h, w, 3]
+        else:
+            space_region = input_space_3d(*self.coord_shape)  # [d, h, w, 3]
         self.coordinates = space2coord(space_region).to(self.device)  # [d*h*w, 3]
 
         # Load model
@@ -279,28 +284,35 @@ class Micro3DReconstructor(nn.Module):
             ref_ = None
         self.ref = ref_
 
-        saving_dic = {
-            "obj": np.log(psf_ + 1e-3),
-            "mode": "max",
-            "cmap": "gray",
-            "title": "PSF",
-            "save_dir": self.args.save_dir,
-        }
-        vis.display_stack_MIP(**saving_dic)
-        saving_dic["obj"] = np.log(np.abs(np.fft.fftshift(np.fft.fftn(psf_))) + 1e-3)
-        saving_dic["title"] = "OTF"
-        vis.display_stack_MIP(**saving_dic)
-        saving_dic["obj"] = y_
-        saving_dic["title"] = "Measurement"
-        saving_dic["mode"] = self.projection_type
-        vis.display_stack_MIP(**saving_dic)
+        if getattr(self.args, "save_global_psf_otf", True):
+            vis.display_stack_MIP(
+                obj=np.log(psf_ + 1e-3),
+                title="PSF",
+                mode="max",
+                cmap="gray",
+                save_dir=self.args.save_dir,
+            )
+            vis.display_stack_MIP(
+                obj=np.log(np.abs(np.fft.fftshift(np.fft.fftn(psf_))) + 1e-3),
+                title="OTF",
+                mode="max",
+                cmap="gray",
+                save_dir=self.args.save_dir,
+            )
+        vis.display_stack_MIP(
+            obj=y_,
+            title="Measurement",
+            mode=self.projection_type,
+            cmap="gray",
+            save_dir=self.block_log_dir,
+        )
 
-        self.psf = torch.from_numpy(psf_).type(dtype).to(self.device)
-        self.y = torch.from_numpy(y_).type(dtype).to(self.device)
-        self.init_data = torch.from_numpy(init_data_).type(dtype).to(self.device)
+        self.psf = torch.from_numpy(psf_).to(device=self.device, dtype=dtype)
+        self.y = torch.from_numpy(y_).to(device=self.device, dtype=dtype)
+        self.init_data = torch.from_numpy(init_data_).to(device=self.device, dtype=dtype)
 
         if self.ref_exist:
-            self.ref = torch.from_numpy(ref_).type(dtype).to(self.device)
+            self.ref = torch.from_numpy(ref_).to(device=self.device, dtype=dtype)
         else:
             self.ref = None
 
@@ -373,7 +385,7 @@ class Micro3DReconstructor(nn.Module):
         optimizer, scheduler = self.set_optim(state="pretrain")
 
         loss_list = np.empty(shape=(1 + args.pretraining_num_iter,))
-        loss_list[:] = np.NaN
+        loss_list[:] = np.nan
 
         win_params = self.PhysManager.WIN_params(self.recover_shape)
         fdmae_loss = GFDMAE_Loss(self.recover_shape, win_params, device=self.device)
@@ -409,8 +421,8 @@ class Micro3DReconstructor(nn.Module):
             if self.progress_state is None:
                 tbar.set_description(desc_str)
                 tbar.refresh()
-            else:
-                # 上报进度到主进程
+            elif step % 10 == 0 or step == args.pretraining_num_iter:
+                # Report iteration progress to the main process every 10 steps (including first & last)
                 self.progress_state[(self.device.index, self.i_index, self.j_index, "pretrain")] = {
                     "step": step,
                     "total": args.pretraining_num_iter,
@@ -418,9 +430,11 @@ class Micro3DReconstructor(nn.Module):
                 }
 
         fit_y_np = out_x_m.detach().cpu().numpy()
-        vis.display_stack_MIP(fit_y_np, "Pretrain Fit", self.projection_type, "gray", args.save_dir)
+        vis.display_stack_MIP(
+            fit_y_np, "Pretrain Fit", self.projection_type, "gray", self.block_log_dir
+        )
         vis.display_curve(
-            -10 * np.log10(loss_list), "-log10 of Pretrain Loss", args.save_dir, "loss"
+            -10 * np.log10(loss_list), "-log10 of Pretrain Loss", self.block_log_dir, "loss"
         )
 
         if self.args.saving_model == "True":
@@ -443,9 +457,9 @@ class Micro3DReconstructor(nn.Module):
         optimizer, scheduler = self.set_optim(state="train")
 
         loss_list = np.empty(shape=(1 + args.training_num_iter,))
-        loss_list[:] = np.NaN
+        loss_list[:] = np.nan
         loss_val_list = np.empty(shape=(1 + args.training_num_iter,))
-        loss_val_list[:] = np.NaN
+        loss_val_list[:] = np.nan
 
         propagator = PP(
             self.psf,
@@ -490,17 +504,17 @@ class Micro3DReconstructor(nn.Module):
                 if step in args.save_step_list:
                     Logger.get_instance().dispaly_MIP(
                         useful_obj.detach().cpu().numpy(),
-                        "network_output,step:%d" % step,
+                        "network_output,step-%d" % step,
                         self.projection_type,
                         "gray",
-                        args.step_image_dir,
+                        self.block_log_dir,
                     )
                     Logger.get_instance().dispaly_MIP(
                         useful_meas_pred.detach().cpu().numpy(),
-                        "conv_output,step:%d" % step,
+                        "conv_output,step-%d" % step,
                         self.projection_type,
                         "gray",
-                        args.step_image_dir,
+                        self.block_log_dir,
                     )
                 loss_list[step] = data_loss.item()
                 obj_max = torch.max(useful_obj).item()
@@ -531,17 +545,19 @@ class Micro3DReconstructor(nn.Module):
             if self.progress_state is None:
                 tbar.set_description(tbar_str)
                 tbar.refresh()
-            else:
+            elif step % 10 == 0 or step == args.training_num_iter:
                 self.progress_state[(self.device.index, self.i_index, self.j_index, "train")] = {
                     "step": step,
                     "total": args.training_num_iter,
                     "desc": tbar_str,
                 }
 
-        vis.display_curve(-10 * np.log10(loss_list), "Training Loss Log10", args.save_dir, "loss")
+        vis.display_curve(
+            -10 * np.log10(loss_list), "Training Loss Log10", self.block_log_dir, "loss"
+        )
         if self.ref_exist:
             vis.display_curve(
-                -10 * np.log10(loss_val_list), "Validation PSNR", args.save_dir, "PSNR"
+                -10 * np.log10(loss_val_list), "Validation PSNR", self.block_log_dir, "PSNR"
             )
             val_loss = torch.mean(torch.square(useful_obj / useful_obj.max() - self.ref)).item()
             # print("Validation PSNR: %.3fdB" % (-10 * np.log10(val_loss)))
@@ -573,7 +589,7 @@ class Micro3DReconstructor(nn.Module):
                 "meas-pred_meas-obj-ref",
                 self.projection_type,
                 "gray",
-                args.save_dir,
+                self.block_log_dir,
             )
             # print the PSNR between the recovered object and the reference object
             psnr = -10 * np.log10(
@@ -586,7 +602,7 @@ class Micro3DReconstructor(nn.Module):
                 "meas-pred_meas-obj",
                 self.projection_type,
                 "viridis",
-                args.save_dir,
+                self.block_log_dir,
             )
         save_rec = self.recover_obj
         Logger.get_instance().save_stack(

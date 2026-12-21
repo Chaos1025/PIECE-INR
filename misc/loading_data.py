@@ -8,7 +8,7 @@ import tifffile as tiff
 import microscPSF.microscPSF as msPSF
 from scipy.io import loadmat
 
-dtype = torch.cuda.FloatTensor
+dtype = torch.float32
 
 
 def check_shape(kernel_shape: list, sample_shape: list):
@@ -51,7 +51,7 @@ class MicroDataLoader:
         psf=None,
         ref=None,
     ):
-        assert args.psf_generation in ["Gibson", "Angular", "External"]
+        assert args.psf_generation in ["External", "Gibson"]
         self.dz = phys_params["units"][0]
         self.dy = phys_params["units"][1]
         self.dx = phys_params["units"][2]

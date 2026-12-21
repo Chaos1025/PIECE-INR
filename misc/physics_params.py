@@ -59,8 +59,8 @@ class PhysicsParamsManager(object):
         dfy = 1 / (h * self.dy)
         dfx = 1 / (w * self.dx)
         params = {
-            "fz_cut": self.z_cut_freq / dfz,
-            "fy_cut": self.r_cut_freq / dfy,
-            "fx_cut": self.r_cut_freq / dfx,
+            "fz_cut": self.z_cut_freq / dfz if self.z_cut_freq < 0.5 / self.dz else d / 2,
+            "fy_cut": self.r_cut_freq / dfy if self.r_cut_freq < 0.5 / self.dy else h / 2,
+            "fx_cut": self.r_cut_freq / dfx if self.r_cut_freq < 0.5 / self.dx else w / 2,
         }
         return params

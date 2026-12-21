@@ -6,19 +6,20 @@ import numpy as np
 
 from einops import rearrange
 
-dtype = torch.cuda.FloatTensor
+dtype = torch.float32
 DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 
-def input_coord_3d(image_depth, image_height, image_width):
-    """Generate meshgrid for a 3D coordinate in [-1, 1]
+def input_coord_3d(image_depth, image_height, image_width, hash_grid=False):
+    """Generate meshgrid for a 3D coordinate in [-1, 1] (or [0, 1] for HashGrid)
 
     Return: 2D tensor with shape [D*H*W, 3]
     """
+    min_bound = 0 if hash_grid else -1
     tensors = [
-        torch.linspace(-1, 1, steps=image_depth),
-        torch.linspace(-1, 1, steps=image_height),
-        torch.linspace(-1, 1, steps=image_width),
+        torch.linspace(min_bound, 1, steps=image_depth),
+        torch.linspace(min_bound, 1, steps=image_height),
+        torch.linspace(min_bound, 1, steps=image_width),
     ]
     mgrid = torch.stack(torch.meshgrid(*tensors, indexing="ij"), dim=-1)
     mgrid = rearrange(mgrid, "h w d c -> (h w d) c")  # [h*w*d, 3]
@@ -26,15 +27,16 @@ def input_coord_3d(image_depth, image_height, image_width):
     return mgrid
 
 
-def input_space_3d(image_depth, image_height, image_width):
-    """Generate 3D grid coordinate in [-1, 1]
+def input_space_3d(image_depth, image_height, image_width, hash_grid=False):
+    """Generate 3D grid coordinate in [-1, 1] (or [0, 1] for HashGrid)
 
     Return: 4D tensor of shape [D, H, W, 3]
     """
+    min_bound = 0 if hash_grid else -1
     tensors = [
-        torch.linspace(-1, 1, steps=image_depth),
-        torch.linspace(-1, 1, steps=image_height),
-        torch.linspace(-1, 1, steps=image_width),
+        torch.linspace(min_bound, 1, steps=image_depth),
+        torch.linspace(min_bound, 1, steps=image_height),
+        torch.linspace(min_bound, 1, steps=image_width),
     ]
     mgrid = torch.stack(torch.meshgrid(*tensors, indexing="ij"), dim=-1)  # [d, h, w, 3]
 
@@ -137,6 +139,8 @@ class PhysicsInformedEllipsoidalEmbedding(nn.Module):
         self.theta = torch.arange(0, 180, theta_degree) * np.pi / 180
         self.phi = torch.arange(phi_degree, 180, 90 - phi_degree) * np.pi / 180
         self.encoding_length = int(np.floor(L))
+        if self.encoding_length < 2:
+            raise ValueError(f"radial_encoding_depth L must be >= 2, got {L}")
         self.theta_num = len(self.theta)
         self.phi_num = len(self.phi)
         self.out_channels = (self.theta_num * self.phi_num + 1) * (2 * self.encoding_length)
@@ -285,7 +289,7 @@ class Embedding(nn.Module):
 
     def __init__(self, in_channels, N_freqs, logscale=True):
         """
-        Defines a function that embeds x to (x, sin(2^k x), cos(2^k x), ...)
+        Defines a function that embeds x to (x, sin(2^k*pi*x), cos(2^k*pi*x), ...)
         in_channels: number of input channels (3 for both xyz and direction)
         """
         super(Embedding, self).__init__()
@@ -301,7 +305,7 @@ class Embedding(nn.Module):
 
     def forward(self, x):
         """
-        Embeds x to (x, sin(2^k x), cos(2^k x), ...)
+        Embeds x to (x, sin(2^k*pi*x), cos(2^k*pi*x), ...)
         Different from the paper, "x" is also in the output
         See https://github.com/bmild/nerf/issues/12
         Inputs:
@@ -312,7 +316,7 @@ class Embedding(nn.Module):
         out = [x]
         for freq in self.freq_bands:
             for func in self.funcs:
-                out += [func(freq * x)]
+                out += [func(np.pi * freq * x)]
 
         return torch.cat(out, -1)
 

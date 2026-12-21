@@ -541,7 +541,7 @@ class WIRE2D(nn.Module):
 
 class HashGridNeRF(nn.Module):
     def __init__(
-        self, hash_grid_config, nerf_hid_dim=128, nerf_hid_layer_num=5, dtype=None
+        self, hash_grid_config, nerf_hid_layer_num=5, nerf_hid_dim=128, dtype=None
     ) -> None:
         import tinycudann as tcnn
 
