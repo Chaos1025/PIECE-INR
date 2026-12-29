@@ -156,7 +156,7 @@ bash scripts/purkinje.sh --acceleration on --exp_name purkinje-on
 
 Append `--gpu_list 0 1` to distribute blocks across GPUs 0 and 1. This works with either acceleration setting.
 
-### Block layout and boundaries
+### Block layout and padding
 
 Each block spans the full depth of the stack. Use `--lateral_view` and `--lateral_overlap` to set the block width and preferred overlap in pixels.
 Use the [preview notebook](block_wise-preview.ipynb) to inspect the grid on a maximum-intensity projection.
@@ -164,15 +164,6 @@ Blocks whose mean and variance both fall below `--pure_background_mean_gate` and
 
 For PSF convolution, `--axial_pad_length` and `--lateral_pad_length` set the **total** extension per axis.
 Use nonnegative even values. For example, `--lateral_pad_length 20` adds 10 voxels on each side along X and Y.
-
-| `--boundary_holding_mode` | Values in the margins |
-| --- | --- |
-| `DEFAULT` | Learn the margins jointly with the measured region. |
-| `ZERO` | Fill the margins with zeros. |
-| `REFLECT` | Mirror the data without duplicating the edge voxel. |
-| `REPEAT` | Wrap the data periodically. |
-
-All four modes support both acceleration settings. The forward model treats values outside the extended block as zero and compares only the central prediction with the measurement.
 
 ### Alternative networks
 
