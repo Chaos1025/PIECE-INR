@@ -23,7 +23,7 @@ data_fidelity_fun = {"mse": mse_loss, "mae": mae_loss, "ssim": ssim_loss}
 import misc.visualize as vis
 import misc.loading_data as ld
 from misc.model_namer import pretrain_model_path, trained_model_path
-from misc.propagator import PhysicalPropagator as PP
+from misc.propagator import ObjectBoundary, PhysicalPropagator as PP
 from misc.physics_params import PhysicsParamsManager
 
 from tqdm import tqdm
@@ -140,6 +140,8 @@ class Micro3DReconstructor(nn.Module):
         self.net_obj_save_path_pretrained_prefix = args.net_obj_save_path_pretrained_prefix
         self.device = device
         self.progress_state = progress_state
+        self.accelerated = getattr(args, "acceleration", "off") == "on"
+        self.progress_interval = 25 if self.accelerated else (10 if progress_state is not None else 1)
 
         if args.log_option == "False":
             Logger.get_instance().set_ability(False)
@@ -158,39 +160,24 @@ class Micro3DReconstructor(nn.Module):
         )
         os.makedirs(self.block_log_dir, exist_ok=True)
 
-        self.net_obj_save_path_pretrained = pretrain_model_path(args, "Seminerf")
-        self.net_obj_save_path_trained = trained_model_path(args, "Seminerf")
+        model_name = "Seminerf_on" if self.accelerated else "Seminerf"
+        if args.boundary_holding_mode != "DEFAULT":
+            model_name += "_" + args.boundary_holding_mode
+        self.net_obj_save_path_pretrained = pretrain_model_path(args, model_name)
+        self.net_obj_save_path_trained = trained_model_path(args, model_name)
         self.psf_shape = args.psf_shape
 
         data_pack = self.load_data()
         self.y_max = data_pack["y_max"]
         self.y_min = data_pack["y_min"]
         self.init_max = data_pack["init_max"]
-        self.boundary_holding_mode = args.boundary_holding_mode
-
-        if self.boundary_holding_mode != "DEFAULT":
-            args.axial_pad_length = 0
-            args.lateral_pad_length = 0
-
-        # load coord
-        axial_padding = args.axial_pad_length
-        lateral_padding = args.lateral_pad_length
-        INPUT_DEPTH, INPUT_WIDTH, INPUT_HEIGHT = data_pack["y_shape"]
+        self.recover_shape = tuple(data_pack["y_shape"])
+        padding = (args.axial_pad_length, args.lateral_pad_length, args.lateral_pad_length)
+        self.boundary = ObjectBoundary(self.recover_shape, padding, args.boundary_holding_mode, device)
+        self.coord_shape = self.boundary.inr_shape
         self.res = (args.psf_dz, args.psf_dx, args.psf_dy)
-        self.padding_array = (axial_padding, lateral_padding, lateral_padding)
-        self.regularize_array = (axial_padding - 2, lateral_padding - 2, lateral_padding - 2)
-        self.recover_shape = (INPUT_DEPTH, INPUT_WIDTH, INPUT_HEIGHT)
-        self.coord_shape = (
-            INPUT_DEPTH + axial_padding,
-            INPUT_WIDTH + lateral_padding,
-            INPUT_HEIGHT + lateral_padding,
-        )
-
-        if args.inr_act_type == "HashGrid":
-            space_region = input_space_3d(*self.coord_shape, **{"hash_grid": True})  # [d, h, w, 3]
-        else:
-            space_region = input_space_3d(*self.coord_shape)  # [d, h, w, 3]
-        self.coordinates = space2coord(space_region).to(self.device)  # [d*h*w, 3]
+        grid = input_space_3d(*self.boundary.full_shape, hash_grid=args.inr_act_type == "HashGrid")
+        self.coordinates = space2coord(self.boundary.inr_grid(grid)).to(self.device)
 
         # Load model
         inr_omega = 30
@@ -210,7 +197,7 @@ class Micro3DReconstructor(nn.Module):
                 gaussian_scale=args.gaussian_scale,
                 gaussian_num=args.gaussian_encoding_num,
                 freq_logscale=freq_logscale,
-                phys_params=self.PhysManager.ENC_params(self.coord_shape),
+                phys_params=self.PhysManager.ENC_params(self.boundary.full_shape),
                 device=self.device,
             ).to(self.device)
         elif args.inr_act_type == "SIREN":
@@ -252,7 +239,8 @@ class Micro3DReconstructor(nn.Module):
         else:
             raise ValueError("Invalid activation type in Micro3DReconstructor.__init__")
 
-        torch.cuda.empty_cache()  # Release useless GPU memory
+        if not self.accelerated:
+            torch.cuda.empty_cache()  # Release useless GPU memory
 
     def load_data(self):
         """
@@ -318,8 +306,21 @@ class Micro3DReconstructor(nn.Module):
 
         return data_pack
 
-    def infer(self, coord):
-        out_x = self.net(coord)
+    def _fixed_features(self, pretrain=False):
+        if not self.accelerated or not isinstance(self.net, Seminerf):
+            return None
+        grid = self.coordinates.view(*self.coord_shape, 3)
+        if pretrain:
+            # Crop the original coordinates. Rebuilding a smaller grid would
+            # change both the sampling interval and the physical frequencies.
+            grid = self.boundary.measured(grid)
+        return self.net.encode_grid(grid)
+
+    def infer(self, coord=None, *, features=None, shape=None):
+        if features is None:
+            out_x = self.net(self.coordinates if coord is None else coord)
+        else:
+            out_x = self.net.nerf.forward_grid(features)
         if self.args.inr_act_type == "HashGrid":
             out_x *= self.args.nerf_max_val
         elif self.args.nerf_beta is None:
@@ -328,7 +329,7 @@ class Micro3DReconstructor(nn.Module):
             out_x = nn.Softplus(beta=self.args.nerf_beta)(out_x)
             out_x = torch.minimum(torch.full_like(out_x, self.args.nerf_max_val), out_x)
 
-        out_x = out_x.view(*self.coord_shape)
+        out_x = out_x.view(shape or self.coord_shape)
 
         return out_x
 
@@ -384,15 +385,17 @@ class Micro3DReconstructor(nn.Module):
         args = self.args
         optimizer, scheduler = self.set_optim(state="pretrain")
 
-        loss_list = np.empty(shape=(1 + args.pretraining_num_iter,))
-        loss_list[:] = np.nan
+        loss_list = self.y.new_empty(1 + args.pretraining_num_iter)
 
-        win_params = self.PhysManager.WIN_params(self.recover_shape)
-        fdmae_loss = GFDMAE_Loss(self.recover_shape, win_params, device=self.device)
-        hybrid_loss = lambda x, y: (ssim_loss(x, y) + fdmae_loss(x, y)) / 2
-        pretrain_loss_dict = {"hybrid": hybrid_loss, "mse": mse_loss, "ssim_loss": ssim_loss}
-        pretrain_loss = pretrain_loss_dict[args.pretrain_loss]
         init_data = self.init_data
+        if args.pretrain_loss == "hybrid":
+            win_params = self.PhysManager.WIN_params(self.recover_shape)
+            fdmae_loss = GFDMAE_Loss(self.recover_shape, win_params, device=self.device)
+            fdmae = fdmae_loss.for_target(init_data, cache=self.accelerated)
+            pretrain_loss = lambda x: (ssim_loss(x, init_data) + fdmae(x)) / 2
+        else:
+            criterion = {"mse": mse_loss, "ssim_loss": ssim_loss}[args.pretrain_loss]
+            pretrain_loss = lambda x: criterion(x, init_data)
 
         if self.progress_state is None:
             tbar = tqdm(
@@ -401,18 +404,22 @@ class Micro3DReconstructor(nn.Module):
         else:
             tbar = range(args.pretraining_num_iter + 1)
 
+        features = self._fixed_features(pretrain=True)
         for step in tbar:
-            out_x = self.infer(self.coordinates)
-
-            out_x_m = crop_stack(out_x, self.padding_array)
-            loss = pretrain_loss(out_x_m, init_data)
+            if features is None:
+                out_x_m = self.boundary.measured(self.infer())
+            else:
+                out_x_m = self.infer(features=features, shape=self.recover_shape)
+            loss = pretrain_loss(out_x_m)
 
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
             scheduler.step()
 
-            loss_list[step] = loss.item()
+            loss_list[step] = loss.detach()
+            if step % self.progress_interval and step != args.pretraining_num_iter:
+                continue
             out_x_max = out_x_m.max().detach().cpu().numpy()
             out_x_min = out_x_m.min().detach().cpu().numpy()
 
@@ -421,14 +428,14 @@ class Micro3DReconstructor(nn.Module):
             if self.progress_state is None:
                 tbar.set_description(desc_str)
                 tbar.refresh()
-            elif step % 10 == 0 or step == args.pretraining_num_iter:
-                # Report iteration progress to the main process every 10 steps (including first & last)
+            else:
                 self.progress_state[(self.device.index, self.i_index, self.j_index, "pretrain")] = {
                     "step": step,
                     "total": args.pretraining_num_iter,
                     "desc": desc_str,
                 }
 
+        loss_list = loss_list.cpu().double().numpy()
         fit_y_np = out_x_m.detach().cpu().numpy()
         vis.display_stack_MIP(
             fit_y_np, "Pretrain Fit", self.projection_type, "gray", self.block_log_dir
@@ -456,19 +463,19 @@ class Micro3DReconstructor(nn.Module):
         args = self.args
         optimizer, scheduler = self.set_optim(state="train")
 
-        loss_list = np.empty(shape=(1 + args.training_num_iter,))
-        loss_list[:] = np.nan
-        loss_val_list = np.empty(shape=(1 + args.training_num_iter,))
-        loss_val_list[:] = np.nan
+        loss_list = self.y.new_empty(1 + args.training_num_iter)
+        loss_val_list = torch.empty_like(loss_list)
 
         propagator = PP(
             self.psf,
             psf_shape=self.psf_shape,
-            obj_shape=self.coord_shape,
-            boundary=self.boundary_holding_mode,
+            obj_shape=self.boundary.full_shape,
+            compact=self.accelerated,
         )
         win_params = self.PhysManager.WIN_params(self.recover_shape)
         fdmae_loss = GFDMAE_Loss(self.recover_shape, win_params, device=self.device)
+        fdmae = fdmae_loss.for_target(self.y, cache=self.accelerated)
+        sigma = self.y.new_tensor([args.hessian_z_scale])
 
         self.net.train()
         if self.progress_state is None:
@@ -478,21 +485,23 @@ class Micro3DReconstructor(nn.Module):
         else:
             tbar = range(args.training_num_iter + 1)
 
+        features = self._fixed_features()
         for step in tbar:
-            obj = self.infer(self.coordinates)
+            inr = self.infer(features=features)
+            obj = self.boundary.extend(inr)
 
             meas_pred = propagator.propagate(obj)
-            useful_meas_pred = crop_stack(meas_pred, self.padding_array)
-            useful_obj = crop_stack(obj, self.padding_array)
+            useful_meas_pred = meas_pred[self.boundary.center]
+            useful_obj = self.boundary.measured(inr)
 
             epsilon = 1e-6
             pred = (useful_meas_pred + self.y_min) / self.y_max
             data_loss = (
                 data_fidelity_fun[args.data_fidelity_term](pred, self.y)
-                + fdmae_loss(pred, self.y) * args.fdmae_loss_weight
+                + fdmae(pred) * args.fdmae_loss_weight
             )
-            reg_obj = obj
-            reg_loss = hessian_loss(reg_obj, args.hessian_z_scale) * args.hessian_weight
+            # Regularize learned voxels only, never the synthetic margins.
+            reg_loss = hessian_loss(inr, sigma) * args.hessian_weight
             loss = data_loss + reg_loss
 
             optimizer.zero_grad()
@@ -516,24 +525,27 @@ class Micro3DReconstructor(nn.Module):
                         "gray",
                         self.block_log_dir,
                     )
-                loss_list[step] = data_loss.item()
-                obj_max = torch.max(useful_obj).item()
-                obj_min = torch.min(useful_obj).item()
-                pred_max = torch.max(useful_meas_pred).item()
-                pred_min = torch.min(useful_meas_pred).item()
+                loss_list[step] = data_loss
                 if self.ref_exist:
                     val_loss = torch.mean(
                         torch.square(useful_obj / useful_obj.max() - self.ref)
-                    ).item()
+                    )
                     loss_val_list[step] = val_loss
+                if step % self.progress_interval and step != args.training_num_iter:
+                    continue
+                obj_max = torch.max(useful_obj).item()
+                obj_min = torch.min(useful_obj).item()
+                if self.ref_exist:
                     tbar_str = "loss=%.3e|data=%.3e|max_x=%.3e|min_x=%.3e|val_psnr=%.2fdB" % (
                         loss.item(),
                         data_loss.item(),
                         obj_max,
                         obj_min,
-                        -10 * np.log10(val_loss),
+                        -10 * np.log10(val_loss.item()),
                     )
                 else:
+                    pred_max = torch.max(useful_meas_pred).item()
+                    pred_min = torch.min(useful_meas_pred).item()
                     tbar_str = "loss=%.3e|data=%.3e|xx=%.1f|nx=%.1e|xy=%.2f|ny=%.1e" % (
                         loss.item(),
                         data_loss.item(),
@@ -545,17 +557,19 @@ class Micro3DReconstructor(nn.Module):
             if self.progress_state is None:
                 tbar.set_description(tbar_str)
                 tbar.refresh()
-            elif step % 10 == 0 or step == args.training_num_iter:
+            else:
                 self.progress_state[(self.device.index, self.i_index, self.j_index, "train")] = {
                     "step": step,
                     "total": args.training_num_iter,
                     "desc": tbar_str,
                 }
 
+        loss_list = loss_list.cpu().double().numpy()
         vis.display_curve(
             -10 * np.log10(loss_list), "Training Loss Log10", self.block_log_dir, "loss"
         )
         if self.ref_exist:
+            loss_val_list = loss_val_list.cpu().double().numpy()
             vis.display_curve(
                 -10 * np.log10(loss_val_list), "Validation PSNR", self.block_log_dir, "PSNR"
             )

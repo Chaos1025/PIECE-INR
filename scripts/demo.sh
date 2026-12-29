@@ -15,6 +15,8 @@ act_func="ReLU"
 # Encoding method, only works when `act_func`="ReLU"
 #   options: "cartesian"/"radial_cartesian"/"gaussian"/"spherical"/"PIEE"
 encoding="PIEE"
+# Set to "on" or pass --acceleration on for faster reconstruction.
+acceleration="off"
 # Output intensity upper bound of the network
 #   empirically 20 or 50
 max_val=50
@@ -42,6 +44,7 @@ python main.py \
 --init_stack_name ${wide_field} \
 --exp_name "<your_exp_name>" \
 --gpu_list 0 \
+--acceleration "${acceleration}" \
 --inr_act_type ${act_func} \
 --hessian_weight ${hessian} \
 --hessian_z_scale ${hess_zscale} \
@@ -57,4 +60,4 @@ python main.py \
 --loading_pretrained_model "False" \
 --saving_model "True" \
 --log_option "True" \
---nerf_max_val ${max_val}
+--nerf_max_val ${max_val} "$@"

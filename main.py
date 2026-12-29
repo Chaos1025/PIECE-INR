@@ -156,6 +156,8 @@ def process_image_block(
 
     device = torch.device(f"cuda:{gpu_id}")
     rec_blocks = {}
+    # Keep the cache local to this worker and this reconstruction.
+    psf_cache = {} if getattr(args, "acceleration", "off") == "on" else None
     original_data_stack_name = args.data_stack_name
     for block_id in block_list:
         i, j = index2ij(block_id, row_num, col_num)
@@ -189,6 +191,7 @@ def process_image_block(
             measurement=block,
             init_guess=init_block,
             ref=ref_block,
+            external_psf_cache=psf_cache,
         )
 
         # Signal of processing new blocks
@@ -505,9 +508,10 @@ if __name__ == "__main__":
     gfp = custom_div_cmap(2**16 - 1, mincol="#000000", midcol="#00FF00", maxcol="#FFFFFF")
 
     os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE"
-    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:32"
 
     args = init_opts()
+    if args.acceleration == "off":
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:32")
     if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
         raise RuntimeError("CUDA GPU is required for reconstruction, but no CUDA device was found.")
     device_count = torch.cuda.device_count()

@@ -189,7 +189,10 @@ class PhysicsInformedEllipsoidalEmbedding(nn.Module):
                 freq_logscale,
             ).to(device)
             fourier_mapping_list.append(torch.matmul(exp_matrix, fourier_mapping))
-        self.fourier_mapping_unfolded = torch.cat(fourier_mapping_list, axis=1)
+        # Move with the model without adding derived frequencies to checkpoints.
+        self.register_buffer(
+            "fourier_mapping_unfolded", torch.cat(fourier_mapping_list, axis=1), persistent=False
+        )
         return None
 
     def forward(self, node):
@@ -199,6 +202,41 @@ class PhysicsInformedEllipsoidalEmbedding(nn.Module):
         for func in self.funcs:
             out += [func(np.pi * radial_proj)]
         return torch.cat(out, -1)
+
+
+class PIEEGrid:
+    """Fixed factors of the original PIEE mapping on a Cartesian (Z, Y, X) grid."""
+
+    def __init__(self, embedding, grid):
+        self.levels = embedding.encoding_length
+        self.theta = embedding.theta_num
+        mapping = embedding.fourier_mapping_unfolded.reshape(3, self.levels, -1)
+        # Each band ends with a purely axial direction. All azimuths in a
+        # (band, zenith) group share one axial frequency.
+        directions = mapping[:, :, :-1].reshape(3, -1, self.theta)
+        xy = grid[0, :, :, 1:].reshape(-1, 2)
+        z = grid[:, 0, 0, :1]
+        a = (xy @ directions[1:].transpose(0, 1)) * torch.pi
+        b = z * directions[0, :, 0] * torch.pi
+        axial = z * mapping[0, :, -1] * torch.pi
+
+        # [sin(a+b), cos(a+b)] = cos(b)[sin(a), cos(a)] + sin(b)[cos(a), -sin(a)].
+        # XY has shape (2 * groups, Y * X, 2 * azimuths), Z has (Z, 2 * groups).
+        sin, cos = a.sin(), a.cos()
+        self.xy = torch.cat([torch.cat([sin, cos], -1), torch.cat([cos, -sin], -1)])
+        self.z = torch.cat([b.cos(), b.sin()], -1)
+        self.axial = torch.cat([axial.sin(), axial.cos()], -1)
+
+    def linear(self, weight, bias):
+        """Compute the dense embedding's linear projection with the current weights."""
+        out = weight.shape[0]
+        w = weight.reshape(out, 2, self.levels, -1)  # output, sin/cos, band, direction
+        offset = F.linear(self.axial, w[..., -1].reshape(out, -1), bias)
+        # One matrix per group, shared by the cosine and sine terms above.
+        w = w[..., :-1].reshape(out, 2, -1, self.theta).permute(2, 1, 3, 0)
+        planes = torch.bmm(self.xy, w.flatten(1, 2).repeat(2, 1, 1))
+        values = (self.z @ planes.flatten(1)).reshape(len(self.z), -1, out)
+        return (values + offset[:, None, :]).reshape(-1, out)
 
 
 class RadialCartesianEmbedding(nn.Module):
@@ -378,6 +416,35 @@ class NeRF(nn.Module):
 
         return obj
 
+    def forward_grid(self, features):
+        """Evaluate the same MLP on fixed features without concatenating skip inputs."""
+        layers = [getattr(self, f"xyz_encoding_{i+1}") for i in range(self.D)]
+        width = layers[0][0].in_features
+        # Project all input branches together. A skip's hidden contribution
+        # is added below, before its ReLU. Each bias is included exactly once.
+        branches = [layer[0] for i, layer in enumerate(layers) if i == 0 or i in self.skips]
+        weights = torch.cat([layer.weight[:, :width] for layer in branches])
+        biases = torch.cat([layer.bias for layer in branches])
+        if isinstance(features, PIEEGrid):
+            inputs = features.linear(weights, biases)
+        else:
+            inputs = F.linear(features, weights, biases)
+        projected = iter(inputs.split(self.W, dim=-1))
+        hidden = F.relu(next(projected))
+        for i, layer in enumerate(layers[1:], start=1):
+            if i in self.skips:
+                hidden = F.relu(next(projected) + F.linear(hidden, layer[0].weight[:, width:]))
+            else:
+                hidden = layer(hidden)
+
+        # No activation separates these affine maps. Compose them once per
+        # forward pass, keeping both original parameters in the autograd graph.
+        first, second = self.enc_last, self.post[0]
+        weight = second.weight @ first.weight
+        bias = F.linear(first.bias, second.weight, second.bias)
+        hidden = F.linear(hidden, weight, bias)
+        return self.post[2](self.post[1](hidden))
+
 
 class Seminerf(nn.Module):  # Spherical encoded fluorescence density field
     def __init__(
@@ -437,6 +504,13 @@ class Seminerf(nn.Module):  # Spherical encoded fluorescence density field
             )
         in_channels = self.embedding.out_channels
         self.nerf = NeRF(D, W, skips, in_channels, out_channels)
+
+    @torch.no_grad()
+    def encode_grid(self, grid):
+        """Prepare only fixed coordinates and frequencies, once per fitting stage."""
+        if isinstance(self.embedding, PhysicsInformedEllipsoidalEmbedding):
+            return PIEEGrid(self.embedding, grid)
+        return self.embedding(grid.reshape(-1, 3))
 
     def forward(self, node):
         """

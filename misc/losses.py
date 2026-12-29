@@ -12,7 +12,7 @@ def hessian_loss(img: torch.Tensor, sigma):
     img: d x h x w
     sigma: scale along z(d) axis
     """
-    sigma = torch.tensor([sigma], dtype=torch.float32, device=img.device)
+    sigma = torch.as_tensor(sigma, dtype=torch.float32, device=img.device).reshape(1)
     fun = torch.abs
     dz = img[1:, :, :] - img[:-1, :, :]  # [d-1, h, w]
     dx = img[:, 1:, :] - img[:, :-1, :]  # [d, h-1, w]
@@ -102,7 +102,15 @@ class GFDMAE_Loss(torch.nn.Module):
             raise ValueError("Invalid shape for GFDMAE_Loss")
         self.window = self.window.to(device)
 
+    def spectrum(self, img):
+        return torch.fft.fftshift(torch.fft.fftn(img)) * self.window
+
     def forward(self, img1, img2):
-        F1 = torch.fft.fftshift(torch.fft.fftn(img1))
-        F2 = torch.fft.fftshift(torch.fft.fftn(img2))
-        return mae_loss(F1 * self.window, F2 * self.window)
+        return mae_loss(self.spectrum(img1), self.spectrum(img2))
+
+    def for_target(self, target, cache=True):
+        """Bind a fixed target for repeated evaluations of the same loss."""
+        if not cache or target.requires_grad:
+            return lambda pred: self(pred, target)
+        spectrum = self.spectrum(target)
+        return lambda pred: mae_loss(self.spectrum(pred), spectrum)

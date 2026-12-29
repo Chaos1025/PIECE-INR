@@ -22,7 +22,7 @@ import misc.loading_data as ld
 from misc.utils import *
 from misc.models import *
 from misc.losses import *
-from misc.propagator import PhysicalPropagator as PP
+from misc.propagator import ObjectBoundary, PhysicalPropagator as PP
 from misc.physics_params import PhysicsParamsManager
 from opt import init_opts, save_opts
 from fluor_rec3d import Logger, WarmupCosineAnnealingLR
@@ -180,11 +180,11 @@ if __name__ == "__main__":
     # title: Construct models
     config = load_config(os.path.join(args.root_dir, "ngp.yaml"))
     net = HashGridNeRF(config, args.nerf_num_filters, args.nerf_num_layers).to(DEVICE)
-    space_region = input_coord_3d(*recover_shape, **{"hash_grid": True}).to(DEVICE)
-
-    propagator = PP(
-        psf, psf_shape=psf_shape, obj_shape=recover_shape, boundary=args.boundary_holding_mode
-    )
+    padding = (args.axial_pad_length, args.lateral_pad_length, args.lateral_pad_length)
+    boundary = ObjectBoundary(recover_shape, padding, args.boundary_holding_mode, DEVICE)
+    grid = input_space_3d(*boundary.full_shape, hash_grid=True)
+    space_region = space2coord(boundary.inr_grid(grid)).to(DEVICE)
+    propagator = PP(psf, obj_shape=boundary.full_shape, psf_shape=psf_shape)
     win_params = physics_manager.WIN_params(recover_shape)
     fdmae_loss = GFDMAE_Loss(recover_shape, win_params, device=DEVICE)
 
@@ -219,7 +219,7 @@ if __name__ == "__main__":
 
         for step in tbar:
             obj = net(space_region)
-            obj = torch.reshape(obj, recover_shape)
+            obj = boundary.measured(obj.view(boundary.inr_shape))
             loss = pretrain_loss(obj, init_data)
 
             optimizer.zero_grad()
@@ -284,14 +284,15 @@ if __name__ == "__main__":
     )
     for step in tbar:
         obj = net(space_region)
-        obj = torch.reshape(obj, recover_shape) * args.nerf_max_val
-        meas_pred = propagator.propagate(obj)
+        inr = obj.view(boundary.inr_shape) * args.nerf_max_val
+        obj = boundary.measured(inr)
+        meas_pred = propagator.propagate(boundary.extend(inr))[boundary.center]
         pred = (meas_pred + y_min) / y_max
         data_loss = (
             data_fidelity_fun[args.data_fidelity_term](pred, y)
             + fdmae_loss(pred, y) * args.fdmae_loss_weight
         )
-        reg_loss = hessian_loss(obj, args.hessian_z_scale) * args.hessian_weight
+        reg_loss = hessian_loss(inr, args.hessian_z_scale) * args.hessian_weight
         loss = data_loss + reg_loss
 
         optimizer.zero_grad()

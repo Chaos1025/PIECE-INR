@@ -50,6 +50,7 @@ class MicroDataLoader:
         init_guess=None,
         psf=None,
         ref=None,
+        external_psf_cache=None,
     ):
         assert args.psf_generation in ["External", "Gibson"]
         self.dz = phys_params["units"][0]
@@ -68,6 +69,7 @@ class MicroDataLoader:
         self.init_data = init_guess
         self.psf = psf
         self.ref = ref
+        self.external_psf_cache = external_psf_cache
 
     def load_data(self, data_dir):
         # loading corresponding .tif data
@@ -82,6 +84,11 @@ class MicroDataLoader:
 
     def load_external_psf(self, psf_shape, psf_dir: str) -> np.ndarray:
         # Loading PSF from external file, and adjust its shape if necessary
+        cache = self.external_psf_cache
+        key = (psf_dir, tuple(psf_shape) if psf_shape is not None else None)
+        if cache is not None and key in cache:
+            return cache[key]
+
         if psf_dir.endswith(".tif"):
             psf_ = tiff.imread(psf_dir).astype(np.float32)
         elif psf_dir.endswith(".mat"):
@@ -95,6 +102,8 @@ class MicroDataLoader:
             psf_ = adjust_matrix_shape(psf_, psf_shape)
         # psf_ = psf_ / np.sum(psf_, axis=(1,2), keepdims=True)
         psf_ = psf_ / np.sum(psf_)  # Normalizing the psf for conservation of energy
+        if cache is not None:
+            cache[key] = psf_
         return psf_
 
     def load(self, PSF_shape=None, *args, **kwargs) -> dict:

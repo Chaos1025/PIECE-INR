@@ -4,6 +4,10 @@ import json
 import yaml
 
 
+ACCELERATION_MODES = ("off", "on")
+BOUNDARY_MODES = ("DEFAULT", "ZERO", "REFLECT", "REPEAT")
+
+
 def set_opts():
     """Set the hyperparameters.
     Add a ArgumentParser object, and add arguments to it.
@@ -122,14 +126,14 @@ def set_opts():
         "--boundary_holding_mode",
         type=str,
         default="DEFAULT",
-        choices=["DEFAULT", "ZERO", "REFLECT", "REPEAT", "REPLICATE", "NULL"],
-        help="DEFAULT: default mode, ZERO: zero padding, REFLECT: reflect padding, REPEAT: repeat padding, NULL: no padding.",
+        choices=BOUNDARY_MODES,
+        help="DEFAULT learns the margins. Other modes extend the center by the same finite padding.",
     )
     parser.add_argument(
-        "--axial_pad_length", type=int, default=20, help="Additional axial padding length"
+        "--axial_pad_length", type=int, default=20, help="Total axial extension (even, split equally between both sides)"
     )  # 0, 10, 20; should be even number
     parser.add_argument(
-        "--lateral_pad_length", type=int, default=20, help="Additional lateral padding length"
+        "--lateral_pad_length", type=int, default=20, help="Total extension per lateral axis (even, split equally between both sides)"
     )  # 0, 20, 40; should be even number
     parser.add_argument(
         "--lateral_view",
@@ -289,6 +293,12 @@ def set_opts():
     )
     # title: Training
     parser.add_argument(
+        "--acceleration",
+        choices=ACCELERATION_MODES,
+        default="off",
+        help="Use 'off' to reproduce the results reported in the paper or 'on' for faster reconstruction.",
+    )
+    parser.add_argument(
         "--gpu_list",
         nargs="*",
         type=int,
@@ -384,6 +394,12 @@ def init_opts():
         print(f"Safely loading pre-set params from {args.config}")
     else:
         print(f"{args.config} not exists, using input params")
+    if isinstance(args.acceleration, bool):  # PyYAML reads unquoted on/off as booleans.
+        args.acceleration = "on" if args.acceleration else "off"
+    if args.acceleration not in ACCELERATION_MODES:
+        parser.error(f"--acceleration must be one of {ACCELERATION_MODES}")
+    if args.boundary_holding_mode not in BOUNDARY_MODES:
+        parser.error(f"--boundary_holding_mode must be one of {BOUNDARY_MODES}")
     return args
 
 
